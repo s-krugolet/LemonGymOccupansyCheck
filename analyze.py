@@ -7,6 +7,10 @@
   python3 analyze.py --club Imanta --hours 7-22 --slot 30 --top 15
 
 Результат: heatmap_<club>.png и таблица в консоли.
+
+Загрузка слота: для каждого 15-минутного замера (время округляется вниз до :00/:15/:30/:45)
+берётся медиана по всем неделям, затем среднее этих медиан внутри слота.
+Медиана отсекает разовые сбои (например, ночные 100%), среднее сглаживает слот.
 """
 import argparse
 import os
@@ -18,6 +22,14 @@ import pandas as pd
 
 DAYS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def slot_occupancy(d):
+    """d: колонки timestamp, dow, slot, occupancy_pct -> Series (dow, slot) с загрузкой слота."""
+    t = d["timestamp"]
+    q = ((t.dt.hour * 60 + t.dt.minute) // 15 * 15).rename("q")
+    med = d.groupby(["dow", "slot", q])["occupancy_pct"].median()
+    return med.groupby(["dow", "slot"]).mean()
 
 
 def main():
@@ -48,28 +60,28 @@ def main():
     d["slot"] = (t.dt.hour * 60 + t.dt.minute) // a.slot * a.slot
     d = d[(t.dt.hour >= h0) & (t.dt.hour < h1)]
 
-    g = d.groupby(["dow", "slot"])["occupancy_pct"].agg(mean="mean", median="median", n="count",
-                                                        p90=lambda s: s.quantile(.9))
+    g = d.groupby(["dow", "slot"])["occupancy_pct"].agg(n="count", p90=lambda s: s.quantile(.9))
+    g.insert(0, "occ", slot_occupancy(d))
     days_seen = d["timestamp"].dt.date.nunique()
     print(f"{club}: {len(d)} замеров за {days_seen} дн. "
           f"({d['timestamp'].min():%d.%m %H:%M} – {d['timestamp'].max():%d.%m %H:%M})")
     if days_seen < 14:
         print("⚠ Меньше двух недель данных — выводы предварительные.")
 
-    best = g[g["n"] >= 2].sort_values(["mean", "p90"]).head(a.top).reset_index()
+    best = g[g["n"] >= 2].sort_values(["occ", "p90"]).head(a.top).reset_index()
     best["день"] = best["dow"].map(lambda i: DAYS[i])
     best["время"] = best["slot"].map(lambda m: f"{m//60:02d}:{m%60:02d}–{(m+a.slot)//60:02d}:{(m+a.slot)%60:02d}")
     print(f"\nСамые свободные слоты ({a.hours} ч):")
-    print(best[["день", "время", "mean", "median", "p90", "n"]].round(1).to_string(index=False))
+    print(best[["день", "время", "occ", "p90", "n"]].round(1).to_string(index=False))
 
     # Лучшее время по каждому дню недели
-    per_day = g[g["n"] >= 2].reset_index().sort_values("mean").groupby("dow").head(1).sort_values("dow")
+    per_day = g[g["n"] >= 2].reset_index().sort_values("occ").groupby("dow").head(1).sort_values("dow")
     print("\nЛучший слот в каждый день:")
     for _, r in per_day.iterrows():
         m = int(r["slot"])
-        print(f"  {DAYS[int(r['dow'])]}  {m//60:02d}:{m%60:02d}  ≈{r['mean']:.0f}%")
+        print(f"  {DAYS[int(r['dow'])]}  {m//60:02d}:{m%60:02d}  ≈{r['occ']:.0f}%")
 
-    pivot = g["mean"].unstack("dow").reindex(columns=range(7))
+    pivot = g["occ"].unstack("dow").reindex(columns=range(7))
     fig, ax = plt.subplots(figsize=(8, max(4, len(pivot) * 0.22)))
     im = ax.imshow(pivot.values, aspect="auto", cmap="RdYlGn_r", vmin=0,
                    vmax=max(60, float(pd.Series(pivot.values.ravel()).max(skipna=True) or 60)))
@@ -77,7 +89,7 @@ def main():
     ax.set_yticks(range(len(pivot)), [f"{m//60:02d}:{m%60:02d}" for m in pivot.index])
     for (i, j), v in pd.DataFrame(pivot.values).stack().dropna().items():
         ax.text(j, i, f"{v:.0f}", ha="center", va="center", fontsize=7)
-    ax.set_title(f"Lemon Gym {club}: средняя загрузка, %")
+    ax.set_title(f"Lemon Gym {club}: загрузка (медиана по неделям), %")
     fig.colorbar(im, ax=ax, shrink=.6)
     fig.tight_layout()
     out = os.path.join(HERE, f"heatmap_{club.replace(' ', '_')}.png")
